@@ -92,6 +92,9 @@ def main():
     ap.add_argument('--cap', type=int, default=None)
     ap.add_argument('--inject_ew', type=float, default=None)
     ap.add_argument('--familiar', type=int, default=0)
+    ap.add_argument('--recompute_ew', type=int, default=0,
+                    help='1: recompute standardized edge weights from raw counts after injection')
+    ap.add_argument('--inject_cnt', type=int, default=1)
     ap.add_argument('--synth', default=None, help='semi-synthetic test set (see rona_hooks._synthesize)')
     ap.add_argument('--prefix', default='replay')
     ap.add_argument('--client', default='All',
@@ -118,6 +121,8 @@ def main():
         RH.CFG['inject_ew'] = c.inject_ew
     if c.synth:
         RH.CFG['synth'] = torch.load(c.synth)
+    if c.recompute_ew:
+        RH.CFG.update(recompute_ew=True, inject_cnt=c.inject_cnt)
     if c.familiar:
         pairs = familiarize(times, s, loader, max(RH.CFG['cap'], 1))
         print('familiarized %d malicious pairs' % len(pairs), flush=True)

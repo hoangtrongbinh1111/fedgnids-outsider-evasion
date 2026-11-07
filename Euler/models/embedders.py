@@ -306,10 +306,79 @@ class RGCN(GCN):
         return self.relu(x)
 
 
+class RArgus(RGCN):
+    '''
+    Second architecture: the four-layer Argus encoder for OpTC of the released
+    ENTENTE code (Argus_OPTC below: c1 -> c2 -> ReLU/dropout(0.1) -> c3 -> ReLU/dropout -> c4
+    -> tanh, DropEdge(0.5) in training), with every GCNConv replaced by RobustConv so that the
+    same aggregators and plug-in trust apply. With agg='gcn' and no trust each layer equals
+    GCNConv. DropEdge drops the same edges from ei, ew and trust and is off in eval mode.
+    '''
+
+    def __init__(self, data_load, data_kws, h_dim, z_dim, device):
+        super(RArgus, self).__init__(data_load, data_kws, h_dim, z_dim, device)
+        from .robust_conv import RobustConv
+        self.c2 = RobustConv(h_dim, h_dim, agg=self.AGG, iters=self.ITERS)
+        self.c3 = RobustConv(h_dim, z_dim, agg=self.AGG, iters=self.ITERS)
+        self.c4 = RobustConv(z_dim, z_dim, agg=self.AGG, iters=self.ITERS)
+        self.drop = nn.Dropout(0.1)
+        self.ac = nn.Tanh()
+        self.p_drop_edge = 0.5
+
+    def _drop_edges(self, ei, ew, tr):
+        if not self.training or self.p_drop_edge <= 0:
+            return ei, ew, tr
+        keep = torch.rand(ei.size(1), device=ei.device) > self.p_drop_edge
+        return ei[:, keep], ew[keep], (tr[keep] if tr is not None else None)
+
+    def step(self, x, ei, ew, trust):
+        '''Encoder on one snapshot (eval mode, used by the attacks), same layers as forward_once.'''
+        x = self.c1(x, ei, ew, trust)
+        x = self.drop(self.relu(self.c2(x, ei, ew, trust)))
+        x = self.drop(self.relu(self.c3(x, ei, ew, trust)))
+        return self.ac(self.c4(x, ei, ew, trust))
+
+    def inner_forward(self, mask_enum):
+        T, n = self.data.T, self.data.num_nodes
+        if T == 0:
+            return None
+        ei, ew, tr = self._batched(mask_enum)
+        ei, ew, tr = self._drop_edges(ei, ew, tr)
+        h = self.c1.lin(self.data.xs.to(self.device)).repeat(T, 1)
+        if torch.is_grad_enabled() and self.AGG != 'gcn':
+            from torch.utils.checkpoint import checkpoint
+            x = checkpoint(self.c1.aggregate, h, ei, ew, tr)
+            x = self.drop(self.relu(checkpoint(self.c2.aggregate, self.c2.lin(x), ei, ew, tr)))
+            x = self.drop(self.relu(checkpoint(self.c3.aggregate, self.c3.lin(x), ei, ew, tr)))
+            x = checkpoint(self.c4.aggregate, self.c4.lin(x), ei, ew, tr)
+        else:
+            x = self.c1.aggregate(h, ei, ew, tr)
+            x = self.drop(self.relu(self.c2(x, ei, ew, tr)))
+            x = self.drop(self.relu(self.c3(x, ei, ew, tr)))
+            x = self.c4(x, ei, ew, tr)
+        return self.ac(x).view(T, n, -1)
+
+    def forward_once(self, mask_enum, i):
+        x = self.data.xs.to(self.device)
+        ei = self.data.ei_masked(mask_enum, i).to(self.device)
+        ew = self.data.ew_masked(mask_enum, i).to(self.device)
+        trust = self.data.trust_masked(mask_enum, i)
+        if trust is not None:
+            trust = trust.to(self.device)
+        ei, ew, trust = self._drop_edges(ei, ew, trust)
+        return self.step(x, ei, ew, trust)
+
+
+# encoder used by detector_rgcn_rref: 'euler' (two-layer RGCN, default) or 'argus' (RArgus);
+# set from --arch in rona_run.build_env
+ARCH = 'euler'
+
+
 def detector_rgcn_rref(loader, kwargs, h_dim, z_dim, **kws):
     device = kwargs.pop('device')
+    enc = RArgus if ARCH == 'argus' else RGCN
     return DetectorEncoder(
-        RGCN(loader, kwargs, h_dim, z_dim, device)
+        enc(loader, kwargs, h_dim, z_dim, device)
     )
 
 

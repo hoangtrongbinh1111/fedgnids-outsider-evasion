@@ -25,6 +25,7 @@ import numpy as np
 import torch
 
 from models.robust_conv import temporal_trust
+from .load_utils import std_edge_w
 
 CACHE_DIR = './data/rona_cache/'
 
@@ -43,7 +44,30 @@ CFG = {
     # idealized attacker whose covering edges are all familiar (each counts
     # as seen >= cap times, i.e. full trust), e.g. footholds that routinely talk to the targets
     'inject_familiar': False,
+    # recompute the standardized weights of a window from the raw event counts
+    # after injection (each injected edge carries inject_cnt events), as a log pipeline would,
+    # instead of appending injected edges with the fixed weight inject_ew
+    'recompute_ew': False,
+    'inject_cnt': 1,
+    # attacker that adds events to connections its hosts already
+    # make in a test window. {snapshot: 2 x m existing edges} whose weight is raised to boost_w.
+    # Boosted edges stay in every metric (they are real connections); data.boosted marks them.
+    'boost': {},
+    'boost_w': 1.0,
+    # alternative weight transform. std_edge_w gives weight 0 to every
+    # edge of a window whose counts are all equal (std 0) or that has a single edge (std NaN);
+    # with ew_fix these windows get weight 0.5 (the weight of a light edge) instead.
+    'ew_fix': False,
 }
+
+
+def fixed_std_edge_w(cnt):
+    '''std_edge_w for one window, except that a zero or undefined std gives every edge 0.5.'''
+    c = cnt.float()
+    sd = c.std() if c.numel() > 1 else torch.tensor(float('nan'))
+    if not torch.isfinite(sd) or sd.item() == 0:
+        return torch.full(c.size(), 0.5)
+    return torch.sigmoid((c.long() / sd).long())
 
 # client -> {'train': Counter, 'val': Counter} of edge -> #snapshots containing it
 HISTORY = {}
@@ -146,14 +170,30 @@ def _inject(data, phase, client):
         data.eis[t] = torch.cat([ei, add], dim=1)
         data.ews[t] = torch.cat([data.ews[t], torch.full((m,), CFG['inject_ew'])])
         if data.cnt is not None:
-            data.cnt[t] = torch.cat([data.cnt[t], torch.ones(m, dtype=data.cnt[t].dtype)])
+            data.cnt[t] = torch.cat([data.cnt[t], torch.full((m,), CFG['inject_cnt'], dtype=data.cnt[t].dtype)])
+            if CFG.get('recompute_ew'):
+                data.ews[t] = std_edge_w([data.cnt[t]])[0].to(data.ews[t].dtype)
         if data.is_test:
             data.ys[t] = torch.cat([data.ys[t], torch.zeros(m, dtype=data.ys[t].dtype)])
         else:
             # injected edges are part of the training signal, never held out
             data.masks[t] = torch.cat([data.masks[t], torch.ones(m, dtype=torch.bool)])
         data.injected[t] = torch.cat([data.injected[t], torch.ones(m, dtype=torch.bool)])
-    data.ei_sizes = [(data.ei_masked(data.TRAIN, t).size(1), data.ei_masked(data.VAL, t).size(1),
+    data.boosted = [torch.zeros(ei.size(1), dtype=torch.bool) for ei in data.eis]
+    if phase == 'test':
+        for t, edges in CFG.get('boost', {}).items():
+            if t >= data.T or edges is None or len(edges[0]) == 0:
+                continue
+            want = set((np.asarray(edges[0]) * n + np.asarray(edges[1])).tolist())
+            keys = (data.eis[t][0] * n + data.eis[t][1]).tolist()
+            idx = torch.tensor([i for i, k in enumerate(keys) if k in want], dtype=torch.long)
+            if idx.numel() == 0:
+                continue
+            w = data.ews[t].clone()
+            w[idx] = torch.clamp(w[idx], min=float(CFG['boost_w'])).to(w.dtype)
+            data.ews[t] = w
+            data.boosted[t][idx] = True
+    data.ei_sizes =[(data.ei_masked(data.TRAIN, t).size(1), data.ei_masked(data.VAL, t).size(1),
                       data.eis[t].size(1)) for t in range(data.T)]
 
 
@@ -194,6 +234,8 @@ def wrap_loader(loader):
             data = loader(**kw)
             torch.save(data, path)
         data = deepcopy(data)
+        if CFG.get('ew_fix') and getattr(data, 'cnt', None) is not None:
+            data.ews = [fixed_std_edge_w(c).to(w.dtype) for c, w in zip(data.cnt, data.ews)]
         phase, client = _phase(kw), kw.get('client', 'All')
         _inject(data, phase, client)
         _attach_trust(data, phase, client)

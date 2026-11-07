@@ -62,10 +62,23 @@ class Stepper:
         self.x = self.enc.data.xs.to(device)
 
     def __call__(self, ei, ew, trust, h):
-        g = self.enc.relu(self.enc.c1(self.x, ei, ew, trust))
-        g = self.enc.relu(self.enc.c2(g, ei, ew, trust))
+        if hasattr(self.enc, 'step'):      # RArgus (--arch argus)
+            g = self.enc.step(self.x, ei, ew, trust)
+        else:
+            g = self.enc.relu(self.enc.c1(self.x, ei, ew, trust))
+            g = self.enc.relu(self.enc.c2(g, ei, ew, trust))
         out, h = self.rnn.rnn(g.unsqueeze(0), h)
         return self.rnn.lin(out)[0], h
+
+
+def recomputed_weights(cnt, k, inject_cnt):
+    '''Standardized weights (loaders.load_utils.std_edge_w) of a window whose raw event counts are
+    cnt after k injected edges with inject_cnt events each: (existing edge weights, injected weight).'''
+    full = torch.cat([cnt, torch.full((k,), float(inject_cnt))])
+    sd = full.std()
+    w = torch.sigmoid(torch.floor(full / sd))
+    w = torch.where(torch.isfinite(full / sd), w, torch.zeros_like(w))
+    return w[:cnt.numel()], (w[cnt.numel()] if k > 0 else torch.sigmoid(torch.floor(torch.tensor(float(inject_cnt)) / sd)))
 
 
 def project_budget(m, B):
@@ -85,7 +98,7 @@ def project_budget(m, B):
 
 def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr=0.2, seed=0,
            base_counts=None, stealth=0.0, cutoff=0.5, margin=1.0, client='All', loss_type='bce', kappa=0.5,
-           control='src', cand_mode='all'):
+           control='src', cand_mode='all', boost=False, boost_w=1.0, model_free=False):
     '''stealth > 0 adds  stealth * sum_c m_c * softplus(logit(cutoff) + 1 - score_c) / B:
     the attacker also wants every injected edge c to score above the detection cutoff,
     so that the covering edges themselves raise no alert.'''
@@ -134,6 +147,71 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
         if control == 'reached':
             controlled |= prior
         ctrl = torch.tensor(sorted(controlled))
+        if boost:
+            # existing connections of the controlled hosts in this window (malicious ones
+            # included); selecting one raises its event weight to boost_w, with its own trust
+            ew_t = data.ews[t].float()
+            bidx = torch.nonzero(torch.isin(data.eis[t][0], ctrl) & (ew_t < boost_w)).flatten()
+            if bidx.numel() == 0:
+                with torch.no_grad():
+                    _, h = step(ei, ew, tr, h)
+                if causal:
+                    seen.update(set(keys_t))
+                prior |= set(mal.flatten().tolist())
+                plan[t] = np.zeros((2, 0), dtype=np.int64)
+                log.append({'t': t, 'n_mal': int(mal.size(1)), 'n_inj': 0, 'p_clean': float('nan'), 'p_adv': float('nan')})
+                continue
+            B = float(budget * mal.size(1))
+            mal_d = mal.to(device)
+            bidx_d = bidx.to(device)
+            gain = (boost_w - ew[bidx_d]).clamp(min=0)
+
+            def boosted_ew(mask):
+                return ew.index_add(0, bidx_d, gain * mask)
+
+            def loss_of(mask):
+                z, _ = step(ei, boosted_ew(mask), tr, h)
+                sc = (z[mal_d[0]] * z[mal_d[1]]).sum(1)
+                if loss_type == 'cw':
+                    loss = torch.relu(logit_cut + kappa - sc).mean()
+                else:
+                    loss = torch.nn.functional.softplus(-sc).mean()
+                return loss, torch.sigmoid(sc)
+
+            m = torch.zeros(bidx.numel(), device=device)
+            for k in range(steps):
+                m.requires_grad_(True)
+                loss, _ = loss_of(m)
+                gr, = torch.autograd.grad(loss, m)
+                with torch.no_grad():
+                    m = project_budget(m - lr * gr / (gr.abs().max() + 1e-12), B)
+            with torch.no_grad():
+                best_m, best_loss = None, float('inf')
+                mc = m.cpu()
+                trials = [torch.zeros_like(mc).scatter_(0, torch.topk(mc, min(int(B), mc.numel())).indices, 1.0)]
+                for _ in range(samples):
+                    bern = torch.bernoulli(mc, generator=g)
+                    if bern.sum() > B:
+                        keep = torch.topk(mc * bern, int(B)).indices
+                        bern = torch.zeros_like(mc).scatter_(0, keep, 1.0)
+                    trials.append(bern)
+                for bm in trials:
+                    l, _ = loss_of(bm.to(device))
+                    if l.item() < best_loss:
+                        best_loss, best_m = l.item(), bm
+                sel = best_m.bool()
+                chosen = data.eis[t][:, bidx[sel]].cpu()
+                _, p_clean = loss_of(torch.zeros_like(m))
+                _, p_adv = loss_of(best_m.to(device))
+                _, h = step(ei, boosted_ew(best_m.to(device)), tr, h)
+            plan[t] = chosen.numpy()
+            if causal:
+                seen.update(set(keys_t))
+            prior |= set(mal.flatten().tolist())
+            log.append({'t': t, 'n_mal': int(mal.size(1)), 'n_inj': int(sel.sum()),
+                        'n_mal_boosted': int(ys[bidx[sel]].sum()),
+                        'p_clean': float(p_clean.mean()), 'p_adv': float(p_adv.mean())})
+            continue
         if cand_mode == 'all':
             tgt = torch.arange(n)
         else:
@@ -171,9 +249,30 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
         mal_d = mal.to(device)
         ei_all = torch.cat([ei, cand], 1)
         tr_all = torch.cat([tr, ctr])
+        if model_free:
+            # baseline that uses no model: B candidates drawn uniformly at random
+            k = int(min(B, cand.size(1)))
+            pick = torch.randperm(cand.size(1), generator=g)[:k]
+            best_m = torch.zeros(cand.size(1)).scatter_(0, pick, 1.0)
+            with torch.no_grad():
+                _, h = step(ei_all, torch.cat([ew, inj_ew * best_m.to(device)]), tr_all, h)
+            chosen = cand[:, best_m.bool().to(device)].cpu()
+            plan[t] = chosen.numpy()
+            if causal:
+                seen.update(set(keys_t) | set((chosen[0] * n + chosen[1]).tolist()))
+            prior |= set(mal.flatten().tolist())
+            log.append({'t': t, 'n_mal': int(mal.size(1)), 'n_inj': k, 'p_clean': float('nan'), 'p_adv': float('nan')})
+            continue
+        ew_plan, w_inj = ew, inj_ew
+        if RH.CFG.get('recompute_ew'):
+            # the log pipeline standardizes event counts per window after injection; the attacker
+            # plans with the weights that result from injecting its full budget
+            cnt_t = data.cnt[t].float()
+            ew_plan, w_inj = recomputed_weights(cnt_t, int(min(B, cand.size(1))), RH.CFG['inject_cnt'])
+            ew_plan, w_inj = ew_plan.to(device), float(w_inj)
 
         def loss_of(mask):
-            z, _ = step(ei_all, torch.cat([ew, inj_ew * mask]), tr_all, h)
+            z, _ = step(ei_all, torch.cat([ew_plan, w_inj * mask]), tr_all, h)
             sc = (z[mal_d[0]] * z[mal_d[1]]).sum(1)
             if loss_type == 'cw':
                 # margin (Carlini-Wagner style) loss: only malicious edges still below
@@ -211,7 +310,11 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
             chosen = cand[:, sel.to(device)].cpu()
             _, p_clean = loss_of(torch.zeros_like(m))
             _, p_adv = loss_of(best_m.to(device))
-            _, h = step(ei_all, torch.cat([ew, inj_ew * best_m.to(device)]), tr_all, h)
+            if RH.CFG.get('recompute_ew'):
+                ew_fin, w_fin = recomputed_weights(cnt_t, int(best_m.sum().item()), RH.CFG['inject_cnt'])
+                _, h = step(ei_all, torch.cat([ew_fin.to(device), float(w_fin) * best_m.to(device)]), tr_all, h)
+            else:
+                _, h = step(ei_all, torch.cat([ew, inj_ew * best_m.to(device)]), tr_all, h)
         plan[t] = chosen.numpy()
         if causal:
             seen.update(set(keys_t) | set((chosen[0] * n + chosen[1]).tolist()))
@@ -256,6 +359,17 @@ def main():
                          "sources plus both endpoints of the malicious edges of earlier windows")
     ap.add_argument('--synth', default=None,
                     help='semi-synthetic test set: torch file {"edges": {t: 2 x m}, "ew": w, "remove_real": bool}')
+    ap.add_argument('--recompute_ew', type=int, default=0,
+                    help='1: recompute the standardized edge weights of each window from raw event counts after '
+                         'injection (covering edges carry --inject_cnt events) instead of a fixed --inject_ew')
+    ap.add_argument('--inject_cnt', type=int, default=1, help='events per covering edge with --recompute_ew')
+    ap.add_argument('--boost', type=int, default=0,
+                    help='1: instead of new covering edges, raise the event weight of up to b*|M_t| connections '
+                         'that the controlled hosts already make in the window (malicious ones included) to '
+                         '--boost_w; these keep their own trust, so familiar ones are fully trusted')
+    ap.add_argument('--boost_w', type=float, default=1.0, help='weight of a boosted connection (1.0 = max observed)')
+    ap.add_argument('--random', type=int, default=0,
+                    help='1: model-free baseline, covering edges drawn uniformly from the candidate set (--cand)')
     ap.add_argument('--client', default='All',
                     help="'All' = global-graph inference; a silo id = attack and evaluate that silo's view "
                          "(its subgraph plus one-hop cross-silo edges, its own cutoff and trust history)")
@@ -271,6 +385,8 @@ def main():
         RH.CFG.update(trust=True, trust_mode=c.plugin_trust)
     if c.inject_ew is not None:
         RH.CFG['inject_ew'] = c.inject_ew
+    if c.recompute_ew:
+        RH.CFG.update(recompute_ew=True, inject_cnt=c.inject_cnt)
     if c.synth:
         RH.CFG['synth'] = torch.load(c.synth)
         c.suffix = '_synth' + os.path.splitext(os.path.basename(c.synth))[0].replace('lanl_synth_', '') + c.suffix
@@ -309,6 +425,16 @@ def main():
         suf += '_ctl' + c.control
     if c.cand != 'all':
         suf += '_cand' + c.cand
+    if c.recompute_ew:
+        suf += '_rw' + ('' if c.inject_cnt == 1 else str(c.inject_cnt))
+    if c.boost:
+        assert not (c.recompute_ew or c.familiar_cover or c.stealth > 0 or c.transfer_from), \
+            '--boost is evaluated with appended weights only'
+        RH.CFG['boost_w'] = c.boost_w
+        suf += '_boost' + ('' if c.boost_w == 1.0 else '%g' % c.boost_w)
+    if c.random:
+        assert not (c.boost or c.recompute_ew or c.transfer_from), '--random uses appended weights only'
+        suf += '_rand'
     suf += c.suffix
     for b in c.budgets:
         t0 = time.time()
@@ -323,9 +449,17 @@ def main():
                                samples=c.samples, base_counts=base_counts, stealth=c.stealth,
                                cutoff=float(model.cutoff), margin=c.margin, client=c.client,
                                loss_type=c.loss, kappa=c.kappa, control=c.control,
-                               cand_mode=c.cand)
+                               cand_mode=c.cand, boost=bool(c.boost), boost_w=c.boost_w,
+                               model_free=bool(c.random))
             torch.save(plan, os.path.join(out_dir, 'plan_b%d%s.pt' % (b, suf)))
-        res = R.evaluate(model, h0, times, s, loader, device, test_inject=plan, client=c.client)
+        if c.boost:
+            RH.CFG['boost'] = plan
+            res = R.evaluate(model, h0, times, s, loader, device, client=c.client)
+            RH.CFG['boost'] = {}
+            if log:
+                res['n_mal_boosted_plan'] = int(sum(l.get('n_mal_boosted', 0) for l in log))
+        else:
+            res = R.evaluate(model, h0, times, s, loader, device, test_inject=plan, client=c.client)
         res['budget'] = b
         res['stealth'] = c.stealth
         res['margin'] = c.margin

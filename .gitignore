@@ -5,3 +5,5 @@ Exps/
 *.npz
 *.pt
 .ipynb_checkpoints/
+analysis/*.json
+analysis/*.md

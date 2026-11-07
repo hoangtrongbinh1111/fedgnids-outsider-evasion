@@ -545,6 +545,12 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
                             param.grad = None
                     loss.backward()
                     client_opts['opt-client-'+str(args.client_list[i])].step()
+                    # optional extra local steps per round (default 1 = released setting)
+                    for _ls in range(kwargs.get('local_steps', 1) - 1):
+                        zs = client_models[model_name].forward(TData.TRAIN)
+                        loss = client_models[model_name].loss_fn(zs, TData.TRAIN, nratio=kwargs['nratio'], device=device, encoder_name=args.encoder_name)
+                        loss.backward()
+                        client_opts['opt-client-'+str(args.client_list[i])].step()
                     elapsed = time.time()-st
                     times.append(elapsed)
                 print("calculate_model_memory_cost")
@@ -590,8 +596,11 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
                 if no_progress == kwargs['patience']:
                     print("Early stopping!")
                     break
-        except:
-            break
+        except Exception as ex:
+            # the released loop broke out silently here, which truncated
+            # training whenever validation failed (e.g. out of memory). Fail loudly instead.
+            print("VALIDATION FAILED in round %d: %r" % (t, ex), flush=True)
+            raise
 
     fed_model.load_states(*fed_model_best[0])
     zs, fed_h0 = fed_model(TData.TEST, include_h=True)

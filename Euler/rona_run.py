@@ -67,6 +67,24 @@ def get_args(argv=None):
     ap.add_argument('--cpu', type=int, default=0)
     ap.add_argument('--threads', type=int, default=4)
     ap.add_argument('--train_inject', default=None, help='pickle of {snapshot: 2xm edges} injected in training')
+    ap.add_argument('--ew_fix', type=int, default=0,
+                    help='1: windows whose event counts have zero or undefined std give every edge weight 0.5 '
+                         'instead of 0 (rona_hooks.fixed_std_edge_w); applied in training and evaluation')
+    ap.add_argument('--fed_gru', type=int, default=0,
+                    help='1: every client and the server model get their own copy of the GRU, so the GRU is '
+                         'trained locally and aggregated by the server like the encoder (the released loop '
+                         'passes one shared GRU object to all models)')
+    ap.add_argument('--reset_grad', type=int, default=0,
+                    help='1: clear gradients after every optimizer step (the released loop never '
+                         'calls zero_grad, so each Adam step uses gradients accumulated since round 1)')
+    ap.add_argument('--local_steps', type=int, default=1,
+                    help='full-batch optimizer steps per client per round (the released loop takes 1); '
+                         'use with --reset_grad 1')
+    ap.add_argument('--arch', default='euler', choices=['euler', 'argus'],
+                    help='encoder: two-layer Euler GCN (default) or the four-layer Argus encoder of the ENTENTE code')
+    ap.add_argument('--local_client', default=None,
+                    help='train one non-federated model on the view of this silo only (its subgraph '
+                         'plus one-hop cross-silo edges) and evaluate it on that view')
     ap.add_argument('--tag', required=True)
     a = ap.parse_args(argv)
     if a.cluster_fname is None:
@@ -93,11 +111,13 @@ def pick_device(a):
 def build_env(a):
     '''Configures hooks/encoder globals and returns (spinup-style args, times, loader).'''
     mc = load_machine_clusters('./data/fl_lanl/ip_dict.json', AUX + a.cluster_fname, 'OPTC')
-    RH.CFG.update(trust=bool(a.trust), tau0=a.tau0, cap=a.cap, trust_mode=a.trust_mode, mc=mc)
+    RH.CFG.update(trust=bool(a.trust), tau0=a.tau0, cap=a.cap, trust_mode=a.trust_mode, mc=mc,
+                  ew_fix=bool(getattr(a, 'ew_fix', 0)))
     # non-default silo partitions get their own per-silo cache keys (see rona_hooks._cache_path)
     RH.CFG['cluster_tag'] = None if a.cluster_fname in ('optc_2_2.json', 'optc_3_3.json') else a.cluster_fname
     embedders.RGCN.AGG = a.agg
     embedders.RGCN.ITERS = a.iters
+    embedders.ARCH = getattr(a, 'arch', 'euler')
     loader = RH.wrap_loader(optc.load_optc_dist)
     spinup.LOAD_FN = loader
 
@@ -114,7 +134,7 @@ def build_env(a):
              'val_end': tr_end, 'te_times': [(tr_end, optc.TIMES['all'])], 'delta': delta}
     RH.CFG['tr_start'] = tr_start
     tr_args = {'epochs': a.fedT, 'min': 1, 'nratio': 1, 'val_nratio': 1, 'fedT': a.fedT,
-               'fedMu': 0.05, 'lr': a.lr, 'patience': 100}
+               'fedMu': 0.05, 'lr': a.lr, 'patience': 100, 'local_steps': getattr(a, 'local_steps', 1)}
     return s, times, loader, tr_args
 
 
@@ -178,8 +198,9 @@ def sync_client_init(rrefs_dict):
     fed = rrefs_dict['fed'].module
     for k, r in rrefs_dict.items():
         if k != 'fed':
-            r.module.c1.load_state_dict(fed.c1.state_dict())
-            r.module.c2.load_state_dict(fed.c2.state_dict())
+            for name in ('c1', 'c2', 'c3', 'c4'):
+                if hasattr(fed, name):
+                    getattr(r.module, name).load_state_dict(getattr(fed, name).state_dict())
 
 
 def train(a, s, times, loader, tr_args, device):
@@ -187,10 +208,31 @@ def train(a, s, times, loader, tr_args, device):
     rnn_args = [a.hidden, a.hidden, a.zdim]
     if a.train_inject:
         RH.CFG['inject']['train'] = torch.load(a.train_inject)
+    if getattr(a, 'reset_grad', 0):
+        # every optimizer in spinup is torch.optim.Adam; clearing the gradients right after each
+        # step gives the usual zero_grad -> backward -> step loop. The shared GRU then also
+        # receives only the current client's gradient in each step.
+        _step = torch.optim.Adam.step
+
+        def step_and_clear(self, *args, **kw):
+            out = _step(self, *args, **kw)
+            self.zero_grad(set_to_none=True)
+            return out
+        torch.optim.Adam.step = step_and_clear
+    if getattr(a, 'fed_gru', 0) and a.fed != 'None':
+        # train_fed builds one GRU and passes it to every DetectorRecurrent; give each model an
+        # identical copy instead. fed_combine averages the full state dicts (GRU included) and
+        # loads the result into every model, so the GRU is then federated like the encoder.
+        import copy
+        _DR = spinup.DetectorRecurrent
+
+        def own_gru(rnn, *args, **kw):
+            return _DR(copy.deepcopy(rnn), *args, **kw)
+        spinup.DetectorRecurrent = own_gru
     t0 = time.time()
-    if a.fed == 'None':
-        s.client = 'All'
-        rrefs = detector_rgcn_rref(loader, data_kwargs(times, 'train', 'All', s.mc, device), *worker_args)
+    if a.fed == 'None' or a.local_client is not None:
+        s.client = 'All' if a.local_client is None else str(a.local_client)
+        rrefs = detector_rgcn_rref(loader, data_kwargs(times, 'train', s.client, s.mc, device), *worker_args)
         model, h0, _ = spinup.train(rrefs, tr_args, s, rnn_args, device)
     else:
         if a.fed == 'Momentum':
@@ -225,14 +267,22 @@ def evaluate(model, h0_train, times, s, loader, device, test_inject=None, return
     with torch.no_grad():
         zs = model.forward(TData.TEST, h0=h0.to(device), no_grad=True)
         data = model.gcns.module.data
-        P, Y, INJ, TT = [], [], [], []
+        P, Y, INJ, TT, BST = [], [], [], [], []
+        boosted = getattr(data, 'boosted', None)
         for t in range(data.T):
             ei = data.eis[t].to(device)
             P.append(model.gcns.decode(ei, zs[t], True).cpu().numpy())
             Y.append((data.ys[t] > 0).numpy())
             INJ.append(data.injected[t].numpy())
             TT.append(np.full(ei.size(1), t))
+            BST.append(boosted[t].numpy() if boosted is not None else np.zeros(ei.size(1), dtype=bool))
     p, y, inj, tt = np.concatenate(P), np.concatenate(Y), np.concatenate(INJ), np.concatenate(TT)
+    bst = np.concatenate(BST)
+    # boosted edges (existing connections with extra events) stay in every metric; their own
+    # flags are reported separately (benign boosted edges only)
+    bst_ben = bst & ~y
+    boost_stats = {'n_boosted': int(bst.sum()), 'n_boosted_mal': int((bst & y).sum()),
+                   'boost_flag_rate': float((p[bst_ben] <= float(model.cutoff)).mean()) if bst_ben.any() else 0.0}
     cutoff = float(model.cutoff)
     # an injected edge that is itself flagged still raises an alert for the defender
     inj_flag = p[inj] <= cutoff
@@ -240,10 +290,12 @@ def evaluate(model, h0_train, times, s, loader, device, test_inject=None, return
     keep = ~inj
     p, y, tt = p[keep], y[keep], tt[keep]
     flag = p <= cutoff
-    quiet = np.array([t not in alarmed_t for t in tt[y]])
+    quiet = np.array([t not in alarmed_t for t in tt[y]], dtype=bool)
+    # a silo view may hold no malicious edge (the small subnets): ranking metrics are then undefined
+    has = bool(y.any()) and not bool(y.all())
     res = {
-        'AP': float(average_precision_score(y, 1 - p)),
-        'AUC': float(roc_auc_score(y, 1 - p)),
+        'AP': float(average_precision_score(y, 1 - p)) if has else float('nan'),
+        'AUC': float(roc_auc_score(y, 1 - p)) if has else float('nan'),
         'cutoff': cutoff,
         'TPR': float(flag[y].mean()),
         'FPR': float(flag[~y].mean()),
@@ -256,6 +308,8 @@ def evaluate(model, h0_train, times, s, loader, device, test_inject=None, return
         'SR_stealthy': float((~flag[y] & quiet).mean()),
         'mal_score_mean': float(p[y].mean()),
     }
+    if boost_stats['n_boosted']:
+        res.update(boost_stats)
     if return_raw:
         return res, {'p': p, 'y': y}
     return res
@@ -273,7 +327,8 @@ def main():
     model, h0, tr_time = train(a, s, times, loader, tr_args, device)
     torch.save({'state': model.state_dict(), 'h0': h0.detach().cpu(), 'args': vars(a)},
                os.path.join(out, 'ckpt.pt'))
-    res = evaluate(model, h0, times, s, loader, device)
+    res = evaluate(model, h0, times, s, loader, device,
+                   client='All' if a.local_client is None else str(a.local_client))
     res.update(train_time=tr_time, **{k: v for k, v in vars(a).items()})
     print('RESULT', json.dumps(res))
     json.dump(res, open(os.path.join(out, 'clean.json'), 'w'), indent=1)

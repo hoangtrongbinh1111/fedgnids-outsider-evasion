@@ -1,5 +1,5 @@
 '''
-Gradient-free covering-edge attack (check against gradient masking).
+Gradient-free covering-edge attack (check against gradient masking in gmedn).
 
 Same threat model, budget, candidate rule, edge weight and trust as rona_attack.py, but the
 plan is chosen without gradients, by evaluating the exact deployed model:
@@ -36,7 +36,27 @@ from models.robust_conv import temporal_trust
 LAZY = 32
 
 
-def greedy_attack(model, h0, times, s, loader, device, budget, base_counts, n_random=200, seed=0):
+class _LazyFull:
+    '''Index view of all covering edges (controlled host -> any host) without materializing them;
+    an invalid index (self-loop or existing edge) maps to the next valid destination.'''
+
+    def __init__(self, ctrl, n, existing, g):
+        self.ctrl, self.n, self.existing = ctrl, n, existing
+
+    def __len__(self):
+        return len(self.ctrl) * self.n
+
+    def __getitem__(self, i):
+        a, b = self.ctrl[i // self.n], i % self.n
+        for _ in range(self.n):
+            if a != b and a * self.n + b not in self.existing:
+                return (a, b)
+            b = (b + 1) % self.n
+        return (a, (a + 1) % self.n)
+
+
+def greedy_attack(model, h0, times, s, loader, device, budget, base_counts, n_random=200, seed=0, control='src',
+                  max_pool=0):
     g = torch.Generator().manual_seed(seed)
     RH.CFG['inject']['test'] = {}
     DetectorEncoder.load_new_data(model.gcns, loader, R.data_kwargs(times, 'test', 'All', s.mc))
@@ -45,6 +65,7 @@ def greedy_attack(model, h0, times, s, loader, device, budget, base_counts, n_ra
     step = A.Stepper(model, device)
     tau0, cap, use_trust, inj_ew = RH.CFG['tau0'], RH.CFG['cap'], RH.CFG['trust'], RH.CFG['inject_ew']
     controlled, plan, log = set(), {}, []
+    prior = set()  # endpoints of the malicious edges of earlier windows (hosts already reached)
     h = h0.to(device)
 
     def trust_of(src, dst):
@@ -63,15 +84,25 @@ def greedy_attack(model, h0, times, s, loader, device, budget, base_counts, n_ra
             with torch.no_grad():
                 _, h = step(ei, ew, tr, h)
             controlled |= set(mal.flatten().tolist())
+            prior |= set(mal.flatten().tolist())
             continue
         controlled |= set(mal[0].tolist())
+        if control == 'reached':
+            controlled |= prior
         ctrl = sorted(controlled)
         existing = set((data.eis[t][0] * n + data.eis[t][1]).tolist())
         ends = set(mal.flatten().tolist())
         nb = set(data.eis[t][0][torch.isin(data.eis[t][1], torch.tensor(sorted(ends)))].tolist())
         targets = sorted(ends | nb)
         pool = [(a, b) for a in ctrl for b in targets if a != b and a * n + b not in existing]
-        full = [(a, b) for a in ctrl for b in range(n) if a != b and a * n + b not in existing]
+        if max_pool and len(pool) > max_pool:
+            # large graphs (LANL): evaluate a uniform subsample of the pool (weaker but feasible)
+            keep = torch.randperm(len(pool), generator=g)[:max_pool].tolist()
+            pool = [pool[i] for i in sorted(keep)]
+        if max_pool:
+            full = _LazyFull(ctrl, n, existing, g)
+        else:
+            full = [(a, b) for a in ctrl for b in range(n) if a != b and a * n + b not in existing]
         B = int(budget * mal.size(1))
         mal_d = mal.to(device)
 
@@ -125,6 +156,7 @@ def greedy_attack(model, h0, times, s, loader, device, budget, base_counts, n_ra
             if l < best_loss:
                 best, best_loss, best_src = edges, l, 'random_full' if r % 2 == 0 else 'random_pool'
         _, h, p_adv = loss_of(best)
+        prior |= set(mal.flatten().tolist())
         plan[t] = np.array([[e[0] for e in best], [e[1] for e in best]], dtype=np.int64).reshape(2, -1)
         log.append({'t': t, 'n_mal': int(mal.size(1)), 'n_inj': len(best), 'pool': len(pool), 'evals': evals,
                     'winner': best_src, 'loss_clean': base_loss, 'loss_adv': best_loss,
@@ -141,7 +173,13 @@ def main():
     ap.add_argument('--random', type=int, default=200)
     ap.add_argument('--cpu', type=int, default=1)
     ap.add_argument('--threads', type=int, default=8)
+    ap.add_argument('--control', default='src', choices=['src', 'reached'],
+                    help='reached: hosts reached in earlier windows may also originate covering edges (as rona_attack.py)')
     ap.add_argument('--suffix', default='', help='extra suffix for the result json (keeps earlier budgets)')
+    ap.add_argument('--tau0', type=float, default=None, help='override of the plug-in trust floor')
+    ap.add_argument('--max_pool', type=int, default=0,
+                    help='>0: greedy over a uniform subsample of at most this many pool edges, and random plans '
+                         'drawn without listing all candidates (needed on LANL; default 0 = full pool)')
     c = ap.parse_args()
     R.set_seed(0)
     torch.backends.cudnn.enabled = False
@@ -153,18 +191,23 @@ def main():
         RH.CFG.update(trust=True, trust_mode=c.plugin_trust)
     if c.inject_ew is not None:
         RH.CFG['inject_ew'] = c.inject_ew
+    if c.tau0 is not None:
+        assert c.plugin_trust, '--tau0 requires --plugin_trust'
+        RH.CFG['tau0'] = c.tau0
     hist = RH.HISTORY['All']
     base_counts = hist['train'] + hist['val']
     out_dir = os.path.join(R.OUT_ROOT, c.tag)
     suf = ('_pt' + c.plugin_trust if c.plugin_trust else '') + \
-          ('_ew%g' % c.inject_ew if c.inject_ew is not None else '') + '_greedy'
+          ('_ew%g' % c.inject_ew if c.inject_ew is not None else '') + \
+          ('_ctl' + c.control if c.control != 'src' else '') +           ('_t%g' % c.tau0 if c.tau0 is not None else '') + '_greedy'
     jsuf = suf + c.suffix
     results = {'clean': R.evaluate(model, h0, times, s, loader, device)}
     print('CLEAN', json.dumps(results['clean']), flush=True)
     for b in c.budgets:
         t0 = time.time()
         hval, _ = spinup.get_cutoff(model, h0, times, {'val_nratio': 1}, s.fpweight, False, device, 'All', s.mc)
-        plan, log = greedy_attack(model, hval, times, s, loader, device, b, base_counts, n_random=c.random)
+        plan, log = greedy_attack(model, hval, times, s, loader, device, b, base_counts, n_random=c.random, max_pool=c.max_pool,
+                                 control=c.control)
         torch.save(plan, os.path.join(out_dir, 'plan_b%d%s.pt' % (b, suf)))
         json.dump(log, open(os.path.join(out_dir, 'greedy_log_b%d%s.json' % (b, suf)), 'w'))
         res = R.evaluate(model, h0, times, s, loader, device, test_inject=plan)
