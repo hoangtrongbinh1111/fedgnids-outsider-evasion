@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import pandas as pd
 import pickle
@@ -118,6 +119,44 @@ class TData(Data):
             else self.eas[t][:, ~self.masks[t]]
 
 
+    def _neg_deg(self, pos, n):
+        """Degree-biased negatives (env NEG_DEG=alpha; NEG_KEEPSRC=1 keeps true source;
+        NEG_MIN=m restricts destinations to history in-degree>=m (hard negatives);
+        NEG_MIX=f fraction of negatives drawn this way, rest uniform)."""
+        alpha = float(os.environ['NEG_DEG'])
+        key = (alpha, os.environ.get('NEG_MIN', '0'))
+        if getattr(self, '_nd_key', None) != key:
+            # history in-degree: distinct in-neighbours over all TRAIN snapshots
+            pairs = torch.cat([self.ei_masked(self.TRAIN, t) for t in range(self.T)], 1)
+            h = (pairs[0] + pairs[1] * self.num_nodes).unique()
+            dst = (h // self.num_nodes)
+            deg = torch.bincount(dst, minlength=self.num_nodes).double().cpu().numpy()
+            mn = float(os.environ.get('NEG_MIN', '0'))
+            w = np.where(deg >= max(mn, 1), deg, 0.0) ** alpha
+            self._nd_p = w / w.sum()
+            self._nd_key = key
+        N = self.num_nodes
+        nb = int(round(n * float(os.environ.get('NEG_MIX', '1'))))
+        keep = os.environ.get('NEG_KEEPSRC', '0') == '1'
+        el1d = (pos[0, :] + pos[1, :] * N).cpu().numpy()
+        out = np.zeros((2, 0), dtype=np.int64)
+        while out.shape[1] < n:
+            m = int(n * 1.25) + 8
+            if keep and pos.size(1) > 0:
+                s = pos[0].cpu().numpy()[np.random.randint(0, pos.size(1), m)]
+            else:
+                s = np.random.randint(0, N, m)
+            d = np.random.choice(N, m, p=self._nd_p)
+            nu = m - int(m * (nb / max(n, 1)))   # uniform part
+            if nu > 0:
+                d[:nu] = np.random.randint(0, N, nu)
+                if not keep:
+                    s[:nu] = np.random.randint(0, N, nu)
+            c = np.stack([s, d])
+            c = c[:, ~np.in1d(c[0] + c[1] * N, el1d)]
+            out = np.concatenate([out, c], 1)
+        return torch.tensor(out[:, :n]).long()
+
     def get_negative_edges(self, enum, nratio=1, start=0):
         negs = []
         size = []
@@ -128,6 +167,10 @@ class TData(Data):
                 pos = self.eis[t]
 
             num_pos = self.ei_sizes[t][enum]
+            if enum == self.TRAIN and os.environ.get('NEG_DEG'):
+                negs.append(self._neg_deg(pos, int(num_pos*nratio)))
+                size.append(negs[-1].size(1))
+                continue
             #ZL, use another sampling method
             # src, dst, neg_dst = structured_negative_sampling(pos, self.num_nodes)
             negs.append(

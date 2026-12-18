@@ -486,6 +486,10 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
     fed_model_best = (fed_model.save_states(), 0)
 
     no_progress = 0
+    # optional (env STALE_DIR, STALE_ROUNDS): keep the global model after the listed rounds so that
+    # plans can later be replayed on models that are older than the deployed one
+    stale_rounds = {int(x) for x in os.environ.get('STALE_ROUNDS', '').split(',') if x} if os.environ.get('STALE_DIR') else set()
+    stale_states = {}
     client_loss = dict()
     if args.cdp_defense == True:
         accountant = MomentAccountant(args.client_number)
@@ -545,7 +549,7 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
                             param.grad = None
                     loss.backward()
                     client_opts['opt-client-'+str(args.client_list[i])].step()
-                    # optional extra local steps per round (default 1 = released setting)
+                    # review round 10: optional extra local steps per round (default 1 = released setting)
                     for _ls in range(kwargs.get('local_steps', 1) - 1):
                         zs = client_models[model_name].forward(TData.TRAIN)
                         loss = client_models[model_name].loss_fn(zs, TData.TRAIN, nratio=kwargs['nratio'], device=device, encoder_name=args.encoder_name)
@@ -584,6 +588,8 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
                 auc,ap = get_score(p,n)
                 print("\tValidation: AP: %0.4f  AUC: %0.4f" % (ap, auc), end='')
                 tot = auc+ap
+                if t + 1 in stale_rounds:
+                    stale_states[t + 1] = copy.deepcopy(fed_model.save_states())
                 if tot > fed_model_best[1]:
                     print('*\n')
                     best_name = 'best-client-'+str(args.client_list[i])
@@ -597,7 +603,7 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
                     print("Early stopping!")
                     break
         except Exception as ex:
-            # the released loop broke out silently here, which truncated
+            # review round 10: the released loop broke out silently here, which truncated
             # training whenever validation failed (e.g. out of memory). Fail loudly instead.
             print("VALIDATION FAILED in round %d: %r" % (t, ex), flush=True)
             raise
@@ -605,6 +611,15 @@ def train_fed(rrefs_dict, kwargs, args, rnn_args, device, fed_device,times_temp,
     fed_model.load_states(*fed_model_best[0])
     zs, fed_h0 = fed_model(TData.TEST, include_h=True)
     states = {'states': fed_model_best[0], 'h0': fed_h0}
+    for r, st in sorted(stale_states.items()):
+        fed_model.load_states(*st)
+        _, h_r = fed_model(TData.TEST, include_h=True)
+        os.makedirs(os.environ['STALE_DIR'], exist_ok=True)
+        torch.save({'state': fed_model.state_dict(), 'h0': h_r.detach().cpu(), 'round': r},
+                   os.path.join(os.environ['STALE_DIR'], 'round%d.pt' % r))
+    if stale_states:
+        fed_model.load_states(*fed_model_best[0])
+        _, fed_h0 = fed_model(TData.TEST, include_h=True)
     os.makedirs('./Exps/FL/', exist_ok=True)
     f = open('./Exps/FL/Fed_'+dataset+'.pkl', 'wb+')
     pickle.dump(states, f, protocol=pickle.HIGHEST_PROTOCOL)

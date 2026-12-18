@@ -85,6 +85,17 @@ def get_args(argv=None):
     ap.add_argument('--local_client', default=None,
                     help='train one non-federated model on the view of this silo only (its subgraph '
                          'plus one-hop cross-silo edges) and evaluate it on that view')
+    ap.add_argument('--inject_client', default=None,
+                    help='with --train_inject: a malicious client that adds the planned edges to its own '
+                         'training data only (no 1-hop visibility rule); the other silos and the pooled '
+                         'history used for trust never see them')
+    ap.add_argument('--insider', type=int, default=None,
+                    help='index of a malicious client whose update is scaled by --insider_lambda before '
+                         'the server aggregates it (model replacement; the server still bounds its norm)')
+    ap.add_argument('--insider_lambda', type=float, default=1.0)
+    ap.add_argument('--server_agg', default='weighted', choices=['weighted', 'median'],
+                    help='server aggregation of the norm-bounded client models: ENTENTE weighted average '
+                         'or coordinate-wise median')
     ap.add_argument('--tag', required=True)
     a = ap.parse_args(argv)
     if a.cluster_fname is None:
@@ -98,6 +109,8 @@ def set_seed(seed):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
+    if os.environ.get('NO_CUDNN'):
+        torch.backends.cudnn.enabled = False     # cuDNN RNN workspace allocation fails on this machine (2026-12-14)
     torch.backends.cudnn.benchmark = False
 
 
@@ -112,7 +125,10 @@ def build_env(a):
     '''Configures hooks/encoder globals and returns (spinup-style args, times, loader).'''
     mc = load_machine_clusters('./data/fl_lanl/ip_dict.json', AUX + a.cluster_fname, 'OPTC')
     RH.CFG.update(trust=bool(a.trust), tau0=a.tau0, cap=a.cap, trust_mode=a.trust_mode, mc=mc,
-                  ew_fix=bool(getattr(a, 'ew_fix', 0)))
+                  ew_fix=bool(getattr(a, 'ew_fix', 0)),
+                  inject_client=getattr(a, 'inject_client', None))
+    SERVER.update(insider=getattr(a, 'insider', None), lam=float(getattr(a, 'insider_lambda', 1.0)),
+                  agg=getattr(a, 'server_agg', 'weighted'))
     # non-default silo partitions get their own per-silo cache keys (see rona_hooks._cache_path)
     RH.CFG['cluster_tag'] = None if a.cluster_fname in ('optc_2_2.json', 'optc_3_3.json') else a.cluster_fname
     embedders.RGCN.AGG = a.agg
@@ -151,6 +167,10 @@ def data_kwargs(times, phase, client, mc, device=None):
     return kw
 
 
+# malicious-client and server-aggregation settings used by momentum_agg (set in build_env)
+SERVER = {'insider': None, 'lam': 1.0, 'agg': 'weighted'}
+
+
 def clip_delta(w, M, fed_model):
     '''Norm bounding as in ENTENTE Eq.10: w <- w_fed + delta * min(1, M / ||delta||), with
     ||delta|| the sum of per-tensor norms as in the released clip_update. A non-finite
@@ -173,6 +193,18 @@ def momentum_agg(w, w_fed, client_list, similarity, defense=False):
     round ~15). ACS weights (0.8 * S^Jac + 0.2 * softmax(mass * velocity)) and norm
     bounding are unchanged.'''
     import fl_utils
+    ins = SERVER['insider']
+    if ins is not None and SERVER['lam'] != 1.0 and w[ins] is not None:
+        # the malicious client sends w_fed + lambda * delta; the server sees only this update
+        w = list(w)
+        lam = SERVER['lam']
+        if lam < 0:
+            # lambda < 0: scale the update to exactly the norm bound of the server (stays unclipped)
+            nrm = sum(torch.norm((w[ins][k] - w_fed[k]).float()) for k in w[ins] if w[ins][k].is_floating_point())
+            lam = float(5.0 / nrm) if nrm > 0 else 1.0
+            print('insider scale to bound: lambda = %.3f' % lam)
+        w[ins] = {k: (w_fed[k] + lam * (w[ins][k] - w_fed[k])) if w[ins][k].is_floating_point()
+                  else w[ins][k] for k in w[ins]}
     idx = [i for i, wi in enumerate(w) if wi is not None]
     client_weights = torch.tensor(fl_utils.calculate_client_weights2(similarity, w))
     moms = []
@@ -182,6 +214,9 @@ def momentum_agg(w, w_fed, client_list, similarity, defense=False):
     weights = 0.8 * client_weights + 0.2 * torch.softmax(torch.tensor(moms), dim=0)
     print('Weights: ', weights)
     clipped = [clip_delta(w[i], 5, w_fed) for i in idx]
+    if SERVER['agg'] == 'median':
+        return {k: (torch.stack([c[k] for c in clipped]).median(dim=0).values
+                    if clipped[0][k].is_floating_point() else clipped[0][k]) for k in clipped[0]}
     tot = weights.sum()
     return {k: sum(weights[j] * clipped[j][k] for j in range(len(idx))) / tot for k in clipped[0]}
 
@@ -286,6 +321,7 @@ def evaluate(model, h0_train, times, s, loader, device, test_inject=None, return
     cutoff = float(model.cutoff)
     # an injected edge that is itself flagged still raises an alert for the defender
     inj_flag = p[inj] <= cutoff
+    p_inj_all = p[inj]
     alarmed_t = set(tt[inj][inj_flag].tolist())
     keep = ~inj
     p, y, tt = p[keep], y[keep], tt[keep]
@@ -308,6 +344,14 @@ def evaluate(model, h0_train, times, s, loader, device, test_inject=None, return
         'SR_stealthy': float((~flag[y] & quiet).mean()),
         'mal_score_mean': float(p[y].mean()),
     }
+    if os.environ.get('MATCH_FPR'):
+        # operating-point-matched read-out (2026-12-14): the cutoff is the MATCH_FPR quantile of the benign
+        # test scores of this very evaluation, so that configurations with different benign score
+        # distributions are compared at the same test false-positive rate
+        cm = float(np.quantile(p[~y], float(os.environ['MATCH_FPR'])))
+        fm = p <= cm
+        res.update({'cutoff_m': cm, 'FPR_m': float(fm[~y].mean()), 'SR_m': float(1 - fm[y].mean()),
+                    'inj_flag_rate_m': float((p_inj_all <= cm).mean()) if inj.any() else 0.0})
     if boost_stats['n_boosted']:
         res.update(boost_stats)
     if return_raw:

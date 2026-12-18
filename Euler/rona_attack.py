@@ -98,7 +98,7 @@ def project_budget(m, B):
 
 def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr=0.2, seed=0,
            base_counts=None, stealth=0.0, cutoff=0.5, margin=1.0, client='All', loss_type='bce', kappa=0.5,
-           control='src', cand_mode='all', boost=False, boost_w=1.0, model_free=False):
+           control='src', cand_mode='all', boost=False, boost_w=1.0, model_free=False, ctrl_silo=None, ctrl_n=0, ctrl_pick='random', ctrl_reach=0, reach_frac=1.0, seg_groups=0, seg_cross=0.0, protect_top=0, protect_mal=0):
     '''stealth > 0 adds  stealth * sum_c m_c * softplus(logit(cutoff) + 1 - score_c) / B:
     the attacker also wants every injected edge c to score above the detection cutoff,
     so that the covering edges themselves raise no alert.'''
@@ -114,6 +114,64 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
     step = Stepper(model, device)
     tau0, cap, use_trust = RH.CFG['tau0'], RH.CFG['cap'], RH.CFG['trust']
     inj_ew = RH.CFG['inject_ew']
+    ctrl_fixed = None
+    if ctrl_silo is not None:
+        # foothold-in-another-silo attacker: a fixed set of ctrl_n compromised hosts that all belong
+        # to silo ctrl_silo replaces the sources of the malicious edges as the origin of covering edges
+        pool = [v for v in range(n) if str(RH.CFG['mc'].get(int(v))) == str(ctrl_silo)]
+        if ctrl_pick == 'random':
+            pick = torch.randperm(len(pool), generator=torch.Generator().manual_seed(seed))[:ctrl_n].tolist()
+        else:
+            # hosts of this silo by number of distinct contacts over the test period: lowest, middle or highest
+            deg = torch.zeros(n, dtype=torch.long)
+            for e in data.eis:
+                deg += torch.bincount(torch.unique(e[0] * n + e[1]) // n, minlength=n) + torch.bincount(torch.unique(e[0] * n + e[1]) % n, minlength=n)
+            order = sorted(range(len(pool)), key=lambda i: (int(deg[pool[i]]), pool[i]))
+            order = [i for i in order if deg[pool[i]] > 0]
+            lo = {'low': 0, 'mid': max(0, len(order) // 2 - ctrl_n // 2), 'high': max(0, len(order) - ctrl_n)}[ctrl_pick]
+            pick = order[lo:lo + ctrl_n]
+        ctrl_fixed = torch.tensor(sorted(pool[i] for i in pick))
+        print('ctrl_silo %s: %d of %d hosts' % (ctrl_silo, len(ctrl_fixed), len(pool)), flush=True)
+    reach = None
+    if ctrl_reach:
+        # connectivity constraint: a controlled host can only add a connection to a host it contacts
+        # at some time in the test period (a covering edge is then an existing pair in a new window)
+        reach = set()
+        for e in data.eis:
+            reach |= set((e[0] * n + e[1]).tolist())
+    # defender policy: no first-time connection may be opened INTO the protected hosts, either the
+    # protect_top hosts with the largest in-degree or every host that is an endpoint of a malicious edge
+    protected = set()
+    if protect_top > 0:
+        indeg = torch.zeros(n, dtype=torch.long)
+        for e in data.eis:
+            indeg += torch.bincount(torch.unique(e[0] * n + e[1]) % n, minlength=n)
+        protected |= set(torch.topk(indeg, min(protect_top, n)).indices.tolist())
+    if protect_mal:
+        for e, y in zip(data.eis, data.ys):
+            protected |= set(e[:, y > 0].flatten().tolist())
+    if os.environ.get('ATT_ONLY_ESTAB'):
+        # stress test of cold-start trust: the attacker may only place covers INTO destinations with at least
+        # ATT_ONLY_ESTAB distinct history in-neighbours (train+val)
+        _H = RH.HISTORY[client]
+        _in = torch.zeros(n)
+        for _k in set(_H['train']) | set(_H['val']):
+            _in[int(_k) % n] += 1
+        protected |= set(torch.nonzero(_in < float(os.environ['ATT_ONLY_ESTAB'])).flatten().tolist())
+        print('ATT_ONLY_ESTAB: %d cold destinations blocked' % len(protected), flush=True)
+    if protected:
+        print('protected hosts: %d' % len(protected), flush=True)
+    if os.environ.get('RANK_ONLY'):
+        # diagnostic: in-degree rank (1 = busiest) of the endpoints of the malicious edges
+        indeg_r = torch.zeros(n, dtype=torch.long)
+        for e in data.eis:
+            indeg_r += torch.bincount(torch.unique(e[0] * n + e[1]) % n, minlength=n)
+        order = torch.argsort(indeg_r, descending=True).argsort()
+        mal = set()
+        for e, y in zip(data.eis, data.ys):
+            mal |= set(e[:, y > 0].flatten().tolist())
+        print('RANKS', sorted(int(order[v]) + 1 for v in mal), 'of', n, flush=True)
+        raise SystemExit
     controlled = set()
     prior = set()       # endpoints of the malicious edges of earlier windows (hosts already reached)
     # causal trust keeps counting during the test phase, including the attacker's own earlier
@@ -123,6 +181,7 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
     plan, log = {}, []
     h = h0.to(device)
     for t in range(data.T):
+        RH.CUR_HR = RH.hour_of(t)
         ei = data.eis[t].to(device)
         ew = data.ews[t].float().to(device)
         tr = data.trust[t].float().to(device)
@@ -146,7 +205,7 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
         controlled |= set((mal.flatten() if control == 'both' else mal[0]).tolist())
         if control == 'reached':
             controlled |= prior
-        ctrl = torch.tensor(sorted(controlled))
+        ctrl = torch.tensor(sorted(controlled)) if ctrl_fixed is None else ctrl_fixed
         if boost:
             # existing connections of the controlled hosts in this window (malicious ones
             # included); selecting one raises its event weight to boost_w, with its own trust
@@ -226,8 +285,19 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
         existing = set((data.eis[t][0] * n + data.eis[t][1]).tolist())
         ok = torch.tensor([(int(a) != int(b)) and (int(a) * n + int(b) not in existing)
                            and (silo_of is None or silo_of(a) == client or silo_of(b) == client)
+                           and (reach is None or int(a) * n + int(b) in reach)
+                           and int(b) not in protected
+                           and (seg_groups <= 0 or (int(a) * 2654435761 % 2 ** 32) % seg_groups == (int(b) * 2654435761 % 2 ** 32) % seg_groups
+                                or ((int(a) * 1000003 + int(b) * 9176 + seed * 7919) * 2654435761 % 2 ** 32) / 2 ** 32 < seg_cross)
+                           and (reach_frac >= 1.0 or ((int(a) * 1000003 + int(b) * 9176 + seed * 7919) * 2654435761 % 2 ** 32) / 2 ** 32 < reach_frac)
                            for a, b in zip(src, dst)])
         cand = torch.stack([src[ok], dst[ok]]).to(device)
+        if RH.CFG.get('cand_seen', 0) > 0 and base_counts is not None:
+            # realistic familiar attacker (2026-12-10): covering edges only along host pairs that
+            # really occur >= cand_seen times in the train+val history (no oracle trust)
+            keep = torch.tensor([base_counts.get(int(a) * n + int(b), 0) >= RH.CFG['cand_seen']
+                                 for a, b in cand.t().tolist()], dtype=torch.bool)
+            cand = cand[:, keep.to(cand.device)] if keep.numel() else cand
         if cand.size(1) == 0:                      # nothing left to inject in this window
             with torch.no_grad():
                 _, h = step(ei, ew, tr, h)
@@ -241,8 +311,11 @@ def attack(model, h0, times, s, loader, device, budget, steps=60, samples=20, lr
             cnt = torch.tensor([base_counts.get(int(a) * n + int(b), 0) + seen[int(a) * n + int(b)]
                                 for a, b in cand.t().tolist()])
             if RH.CFG.get('inject_familiar'):
-                cnt = cnt.clamp(min=cap)
-            ctr = temporal_trust(cnt, tau0, cap).float().to(device)
+                cnt = cnt.clamp(min=int(RH.CFG.get('fam_count') or cap))
+            if RH.TRUST_FN is not None:       # learned trust: the attacker is white-box and uses the same function
+                ctr = RH.TRUST_FN(cnt, cand[0].cpu(), cand[1].cpu(), n).detach().float().to(device)
+            else:
+                ctr = temporal_trust(cnt, tau0, cap).float().to(device)
         else:
             ctr = torch.ones(cand.size(1), device=device)
         B = float(budget * mal.size(1))
@@ -343,6 +416,13 @@ def main():
     ap.add_argument('--familiar', type=int, default=0,
                     help='1: every malicious test pair counts as seen >= cap times in train+val '
                          '(idealized familiar-path attacker; model weights unchanged)')
+    ap.add_argument('--learned_trust', default=None,
+                    help='path of a LearnedTrust checkpoint (replaces tau0/kappa_cap); needs --plugin_trust frozen')
+    ap.add_argument('--fam_count', type=int, default=0,
+                    help='with --familiar_cover: covering pairs count as seen this many times (default: = trust cap)')
+    ap.add_argument('--cand_seen', type=int, default=0,
+                    help='realistic familiar attacker: covering edges only along host pairs seen >= this many '
+                         'times in train+val history (0 = off)')
     ap.add_argument('--familiar_cover', type=int, default=0,
                     help='1: every covering edge counts as seen >= cap times (full trust); idealized '
                          'attacker with footholds that routinely talk to the targets')
@@ -357,6 +437,18 @@ def main():
                     help="hosts that may originate covering edges: sources of malicious edges so far (default), "
                          "both endpoints (including the current window's destinations), or 'reached': current "
                          "sources plus both endpoints of the malicious edges of earlier windows")
+    ap.add_argument('--ctrl_silo', default=None,
+                    help='covering edges originate only from --ctrl_n compromised hosts of this silo')
+    ap.add_argument('--ctrl_n', type=int, default=0)
+    ap.add_argument('--ctrl_pick', default='random', choices=['random', 'low', 'mid', 'high'])
+    ap.add_argument('--ctrl_reach', type=int, default=0)
+    ap.add_argument('--protect_top', type=int, default=0, help='no covering edge into the K hosts of largest in-degree')
+    ap.add_argument('--protect_mal', type=int, default=0, help='no covering edge into any endpoint of a malicious edge')
+    ap.add_argument('--seg_groups', type=int, default=0,
+                    help='block segmentation: hosts fall into this many groups, same-group pairs are reachable, other pairs with probability --seg_cross')
+    ap.add_argument('--seg_cross', type=float, default=0.0)
+    ap.add_argument('--reach_frac', type=float, default=1.0,
+                    help='network segmentation: each (source, destination) pair is reachable with this probability (fixed pseudo-random mask)')
     ap.add_argument('--synth', default=None,
                     help='semi-synthetic test set: torch file {"edges": {t: 2 x m}, "ew": w, "remove_real": bool}')
     ap.add_argument('--recompute_ew', type=int, default=0,
@@ -370,6 +462,9 @@ def main():
     ap.add_argument('--boost_w', type=float, default=1.0, help='weight of a boosted connection (1.0 = max observed)')
     ap.add_argument('--random', type=int, default=0,
                     help='1: model-free baseline, covering edges drawn uniformly from the candidate set (--cand)')
+    ap.add_argument('--share_hist', type=int, default=0,
+                    help="1: the silos pool their edge-familiarity counts (train+val history), so that trust "
+                         "in one silo's view also counts connections seen only by the other silos")
     ap.add_argument('--client', default='All',
                     help="'All' = global-graph inference; a silo id = attack and evaluate that silo's view "
                          "(its subgraph plus one-hop cross-silo edges, its own cutoff and trust history)")
@@ -383,6 +478,10 @@ def main():
     a, s, times, loader, model, h0 = load_model(c.tag, device)
     if c.plugin_trust:
         RH.CFG.update(trust=True, trust_mode=c.plugin_trust)
+    if c.learned_trust:
+        from learned_trust import install
+        install(c.learned_trust)
+        suf_lt = '_lt' + os.path.splitext(os.path.basename(c.learned_trust))[0]
     if c.inject_ew is not None:
         RH.CFG['inject_ew'] = c.inject_ew
     if c.recompute_ew:
@@ -398,6 +497,16 @@ def main():
         RH.CFG['inject']['train'] = {}
         for ph in ('train', 'val'):                      # builds this silo's trust history
             loader(**R.data_kwargs(times, ph, c.client, s.mc))
+    if c.share_hist and c.client != 'All':
+        others = sorted({str(v) for v in s.mc.values()} - {str(c.client)})
+        pooled = Counter()
+        for k in others:
+            for ph in ('train', 'val'):
+                loader(**R.data_kwargs(times, ph, k, s.mc))
+            pooled.update(RH.HISTORY[k]['train'])
+            pooled.update(RH.HISTORY[k]['val'])
+        RH.EXTRA_TEST_COUNTS.update(pooled)
+        print('shared familiarity from silos %s: %d pairs' % (others, len(pooled)), flush=True)
     hist = RH.HISTORY[c.client]
     base_counts = hist['train'] + hist['val'] + RH.EXTRA_TEST_COUNTS
     out_dir = os.path.join(R.OUT_ROOT, c.tag)
@@ -408,12 +517,36 @@ def main():
     suf = '_s%g' % c.stealth if c.stealth > 0 else ''
     if c.plugin_trust:
         suf = '_pt' + c.plugin_trust + suf
+    if c.learned_trust:
+        suf = suf_lt + suf
     if c.inject_ew is not None:
         suf += '_ew%g' % c.inject_ew
     if c.stealth > 0 and c.margin != 1.0:
         suf += '_m%g' % c.margin
     if c.familiar:
         suf += '_fam'
+    if c.ctrl_reach and c.ctrl_silo is None:
+        suf += '_reach'
+    if c.protect_top > 0:
+        suf += '_ptop%d' % c.protect_top
+    if c.protect_mal:
+        suf += '_pmal'
+    if c.seg_groups > 0:
+        suf += '_seg%d_x%g' % (c.seg_groups, c.seg_cross)
+    if c.reach_frac < 1.0:
+        suf += '_rf%g' % c.reach_frac
+    if (c.reach_frac < 1.0 or c.seg_groups > 0) and c.seed:
+        suf += '_ms%d' % c.seed
+    if c.ctrl_silo is not None:
+        suf += '_cs%s_n%d' % (c.ctrl_silo, c.ctrl_n) + ('' if c.ctrl_pick == 'random' else '_' + c.ctrl_pick) + ('_reach' if c.ctrl_reach else '')
+    if c.cand_seen:
+        RH.CFG['cand_seen'] = c.cand_seen
+        suf += '_seen%d' % c.cand_seen
+    if c.fam_count:
+        # pre-positioning depth (2026-12-10): every covering pair counts as seen fam_count times,
+        # instead of full trust (== defense cap). Needs --familiar_cover 1.
+        RH.CFG['fam_count'] = c.fam_count
+        suf += '_famk%d' % c.fam_count
     if c.familiar_cover:
         RH.CFG['inject_familiar'] = True
         suf += '_famcov'
@@ -435,6 +568,8 @@ def main():
     if c.random:
         assert not (c.boost or c.recompute_ew or c.transfer_from), '--random uses appended weights only'
         suf += '_rand'
+    if c.share_hist:
+        suf += '_sh'
     suf += c.suffix
     for b in c.budgets:
         t0 = time.time()
@@ -448,7 +583,7 @@ def main():
             plan, log = attack(model, hval, times, s, loader, device, b, steps=c.steps, seed=c.seed,
                                samples=c.samples, base_counts=base_counts, stealth=c.stealth,
                                cutoff=float(model.cutoff), margin=c.margin, client=c.client,
-                               loss_type=c.loss, kappa=c.kappa, control=c.control,
+                               loss_type=c.loss, kappa=c.kappa, control=c.control, ctrl_silo=c.ctrl_silo, ctrl_n=c.ctrl_n, ctrl_pick=c.ctrl_pick, ctrl_reach=c.ctrl_reach, reach_frac=c.reach_frac, seg_groups=c.seg_groups, seg_cross=c.seg_cross, protect_top=c.protect_top, protect_mal=c.protect_mal,
                                cand_mode=c.cand, boost=bool(c.boost), boost_w=c.boost_w,
                                model_free=bool(c.random))
             torch.save(plan, os.path.join(out_dir, 'plan_b%d%s.pt' % (b, suf)))

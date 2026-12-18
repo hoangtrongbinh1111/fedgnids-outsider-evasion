@@ -1,5 +1,5 @@
 '''
-Semi-synthetic lateral-movement campaigns on OpTC (does the attack/defense
+Semi-synthetic lateral-movement campaigns on OpTC (review experiment: does the attack/defense
 evidence depend on the single recorded red-team campaign?).
 
 The real red-team edges are removed from the OpTC test period (rona_hooks._synthesize), and a

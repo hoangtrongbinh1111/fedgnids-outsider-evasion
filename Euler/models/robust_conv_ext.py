@@ -72,7 +72,7 @@ CFG = dict(softmed_T=1.0, trim=0.2, rung_gamma=3.0, rung_lam_hat=0.9, rung_eps=0
            rung_max_w=1e3, surr_tau=0.1, col_chunk=4)
 
 NEW_AGGS = ('softmed', 'rung', 'rungl1', 'median', 'trmean', 'guardn', 'gat', 'gatn', 'gmednm', 'gcnanc')
-# mechanism controls for gmedn: its K=3 IRLS starts at the node's own message, whose
+# mechanism controls for gmedn (review round 6): its K=3 IRLS starts at the node's own message, whose
 # self-loop then gets ~100x weight in the first step (distance 0, smoothing 1e-2).
 #   gmednm  same geometric-median IRLS, started at the n-weighted mean instead (median, no anchor)
 #   gcnanc  n-weighted mean with the self-loop weight x100 (the anchor, no distance-based reweighting)

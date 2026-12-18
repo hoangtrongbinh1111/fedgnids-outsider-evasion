@@ -1,6 +1,6 @@
 '''
 Crossed (seed x host-pair) bootstrap and pair-level reporting for the OpTC evasion results
-(uncertainty that respects the data structure: 5 training seeds x 25 malicious
+(review request: uncertainty that respects the data structure, 5 training seeds x 25 malicious
 host pairs, and pair-level detection counts).
 
 Inputs: replay files Exps/rona/<tag>/<prefix>_<plan>.npz written by Euler/rona_replay.py, with

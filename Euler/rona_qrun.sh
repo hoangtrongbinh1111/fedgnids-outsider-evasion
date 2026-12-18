@@ -1,5 +1,5 @@
 #!/bin/bash
-# Dynamic job queue. Re-reads the queue file before every job, so jobs can be
+# Dynamic job queue (review round 5). Re-reads the queue file before every job, so jobs can be
 # appended or reordered while the lane runs.
 #   bash Euler/rona_qrun.sh Exps/queue_A.txt A        [PY=/path/to/python]
 # Line formats (blank lines and lines starting with # are ignored; "END" stops the lane once
@@ -8,7 +8,7 @@
 #   job   <TAG> <OUTFILE> <LOG> <python args...> done = Exps/rona/<TAG>/<OUTFILE> exists;
 #                                                runs only after <TAG> finished training
 # A job that fails twice is recorded in Exps/qfail_<lane>.txt and skipped.
-source "$(dirname "$0")/rona_fed_common.sh"
+source "$(dirname "$0")"/rona_fed_common.sh
 PY=${PY:-python}
 Q=$1; L=$2; FAIL=Exps/qfail_$L.txt; touch $FAIL
 nfail() { grep -cxF "$1" $FAIL; }

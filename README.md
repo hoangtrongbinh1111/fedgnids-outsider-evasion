@@ -1,6 +1,6 @@
 # fedgnids-outsider-evasion
 
-Code for the paper *Inference-time evasion of graph-based intrusion detection in federated deployments and per-silo history-aware defenses*.
+Code for the paper *Inference-time evasion of federated graph neural network intrusion detection and per-silo history-aware defenses*.
 
 The repository studies an outsider who controls a few compromised hosts, but no federated client and no log pipeline, and who injects *covering connections* at inference time so that its malicious edges are scored as benign by a federated graph-based network intrusion detection system (GNIDS). It contains
 
@@ -86,6 +86,22 @@ Baselines and controls use `rona_run_b.py` / `rona_attack_b.py` with `--agg soft
 
 `rona_replay.py` re-scores saved plans (`--plans clean <plan.pt> ...`) and writes per-edge scores (`replay_*.npz`) that the analysis scripts read. `rona_qrun.sh` and `rona_qrun2.sh` run job lists (`train`/`job` lines), and `analysis/jobs_*.py` write the job lists of the low-floor, model-free and centralized experiments.
 
+## Attack conditions (reachability, protection, staleness)
+
+`Euler/rona_attack.py` restricts the covering edges the attacker may use. `--reach_frac p` makes each (source, destination) pair reachable with probability p, drawn with a fixed pseudo-random mask whose seed is `--seed`, and `--seg_groups G --seg_cross q` blocks pairs across G groups except for a share q. `--ctrl_silo J --ctrl_n N [--ctrl_pick low|mid|high] [--ctrl_reach 1]` limits the controlled hosts to N hosts of one silo and, with `--ctrl_reach`, to pairs seen before. Defender policies are `--protect_top K` (first-time connections into the K hosts of highest in-degree are refused) and `--protect_mal 1` (the same for the endpoints of all malicious edges, which is an oracle policy). Output files carry the suffixes `_rf<p>`, `_ms<seed>`, `_seg<G>_x<q>`, `_ptop<K>`, `_pmal`, `_cs<J>_n<N>`.
+
+`Euler/rona_pairboot.py` computes the cluster bootstrap over malicious host pairs from `replayrf_*.npz` files (`--prefix replayrf --plan plan_b1 plan_b10`; for GMed-T add `--model F_entente_gmedn_s%d` and the plan names with the `_ptfrozen` suffix). With the environment variables `STALE_DIR` and `STALE_ROUNDS=1,3,5` set during training, `spinup.py` saves the global model after those rounds, and `Euler/rona_stale_make.py --tag <tag>` turns them into tags that `rona_replay.py` can load. `analysis/fig_conditions.py` draws the reachability and protection figure of the paper (run it from the ENTENTE directory).
+
+## Malicious client (insider) experiments
+
+ENTENTE evaluates malicious clients that scale up their updates and replay malicious edges into training. The paper repeats this case with one malicious client of three (client 0). `Euler/rona_make_insider.py` writes the training plan (the 25 malicious host pairs plus trigger edges from each malicious source to two hosts of client 0) and the test trigger plan:
+
+```
+python Euler/rona_make_insider.py --client 0 --out_train Exps/plans/insider_c0_train.pt --out_test Exps/plans/insider_c0_trigger.pt
+```
+
+`analysis/jobs_insider.py` writes the job lists (`Exps/queue_IA.txt` for ENTENTE-GCN and `Exps/queue_IB.txt` for GMed-T), which run with `bash Euler/rona_qrun.sh Exps/queue_IA.txt IA`. The relevant options of `Euler/rona_run.py` are `--train_inject <plan> --inject_client 0` (only client 0 trains on the plan), `--insider 0 --insider_lambda 10` (the client scales its update before norm bounding) and `--server_agg median` (coordinate-wise median at the server). The runs use `--reset_grad 1 --fed_gru 1`, so the server aggregates and bounds the GRU as well. `analysis/insider_summary.py` prints the table of the paper.
+
 ## Analysis scripts
 
 Scripts in `Euler/`:
@@ -121,6 +137,23 @@ Scripts in `analysis/` read `Exps/rona/<tag>/` (set `RONA_EXPS` to use another f
 | Training sensitivity | `analysis/sensitivity.py`, `analysis/tpr_fixed_fpr.py` |
 | Recomputed event weights | `analysis/recomputed_weights.py` |
 | Location estimators, reproduction of ENTENTE | `Euler/rona_report.py` |
+| Malicious client (insider) | `analysis/insider_summary.py`, `analysis/jobs_insider.py` |
+
+## Added in the revised version
+
+The scripts below produce the later results of the paper. They are additive and leave the earlier scripts unchanged.
+
+| Paper result | Script and settings |
+|---|---|
+| Probation trust (distinct time buckets, default bucket 24 windows, cap 30) | `loaders/rona_hooks.py`, environment variable `ENT_BUCKET=24` |
+| Destination reliability for cold victims | `Euler/cold_trust.py` (`COLD_N0`, `COLD_MODE`, `COLD_EST`, `COLD_K0`), `Euler/cold_strat_run.py`, `Euler/rona_attack_lanl_cold.py` |
+| Causal attacker that adds fake in-neighbours during deployment, pre-establishment break points | `Euler/rona_causal_preest.py` (`COLD_CAUSAL=1`) |
+| Pre-positioned connections in the training windows | `Euler/rona_farm.py`, `Euler/rona_farm_grid.sh`, `Euler/rona_farm_seeds.sh` |
+| Semi-synthetic busy-server and stratified campaigns | `Euler/rona_make_synth_busy.py`, `Euler/rona_make_synth_strat.py`, `Euler/rona_strat.py` |
+| Certificate and trust-mass analyses | `Euler/rona_certify.py`, `Euler/mass_budget.py` |
+| Learned trust and attacker variants tried (not claimed) | `Euler/learned_trust.py`, `Euler/bct_trust.py`, `Euler/rl_attacker.py`, `Euler/cover_aug.py` |
+
+Shell scripts change to the repository root themselves, so they can be started from any folder. Experiment outputs are written to `Exps/`, which is not part of the repository.
 
 ## Files
 

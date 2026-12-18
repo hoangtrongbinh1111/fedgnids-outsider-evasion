@@ -32,11 +32,23 @@ _load_model, _attack = A.load_model, A.attack
 
 
 def load_model(*a, **k):
+    if os.environ.get('MB_MODE'):
+        import mass_budget                    # per-node trust-mass budget, test time only (installed before history is built)
+        mass_budget.install(mode=os.environ['MB_MODE'], q=float(os.environ.get('MB_Q', '0.9')),
+                            c0=int(os.environ.get('MB_C0', '12')), floor=float(os.environ.get('MB_FLOOR', '0.3')))
     out = _load_model(*a, **k)
     if OVR.tau0 is not None:
         RH.CFG['tau0'] = OVR.tau0
     if OVR.cap is not None:
         RH.CFG['cap'] = OVR.cap
+    if os.environ.get('BCT_LAM') or os.environ.get('BCT_RAND') or os.environ.get('BCT_LAMT'):
+        import bct_trust                      # behavioural-consistency trust (2026-12-14), test time only
+        bct_trust.install(lam=float(os.environ.get('BCT_LAM', '0')), rand=float(os.environ.get('BCT_RAND', '0')),
+                         lamt=float(os.environ.get('BCT_LAMT', '0')))
+    if os.environ.get('COLD_N0'):
+        import cold_trust                     # destination-reliability (cold-start) trust, test time only
+        cold_trust.install(n0=float(os.environ['COLD_N0']), gamma=float(os.environ.get('COLD_GAMMA', '1')),
+                           mode=os.environ.get('COLD_MODE', 'a'))
     return out
 
 

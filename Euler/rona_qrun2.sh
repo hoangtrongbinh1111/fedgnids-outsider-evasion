@@ -4,7 +4,7 @@
 # keeps the lock for HOLD seconds while the job allocates its memory; only then may another lane
 # start a job. Same queue format as rona_qrun.sh.
 #   PY=... NEED_GB=4 bash Euler/rona_qrun2.sh Exps/queue_E.txt E
-source "$(dirname "$0")/rona_fed_common.sh"
+source "$(dirname "$0")"/rona_fed_common.sh
 PY=${PY:-python}
 Q=$1; L=$2; FAIL=Exps/qfail_$L.txt; touch $FAIL
 LOCK=Exps/.memlock

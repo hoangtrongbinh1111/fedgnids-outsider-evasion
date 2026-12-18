@@ -1,5 +1,5 @@
 '''
-Trust-farming / pre-positioning plan. An attacker that is already present during the
+Trust-farming / pre-positioning plan (H3). An attacker that is already present during the
 IDS training window creates the very edges it will later use for the attack (every unique
 malicious (src, dst) pair of the test period) in k training snapshots drawn from the last
 `window` snapshots of the training period, so that at test time these edges have a

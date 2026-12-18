@@ -1,6 +1,7 @@
 '''
-Theory-vs-implementation check. A reference Weiszfeld solver started at the node's own message
-m_i would stay there (the self-loop has distance 0 and an enormous weight). Here the exact a-weighted geometric median mu* is computed
+Corrected theory-vs-implementation check (review round 6). rona_irls_gap.py started its reference
+Weiszfeld solver at the node's own message m_i; the self-loop then has distance 0 and an enormous
+weight, so the reference never leaves m_i. Here the exact a-weighted geometric median mu* is computed
 from the a-weighted mean with 500 Weiszfeld steps (distances floored at 1e-6 rho to step over data
 points). Per gmedn call (layer 1, layer 2 alternate) and per node with >= 2 neighbours besides itself:
     gap  = ||mu^(K) - mu*|| / rho*     deployed K-step layer vs exact median

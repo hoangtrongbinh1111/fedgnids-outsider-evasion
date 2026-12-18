@@ -5,7 +5,7 @@ Novelty ("never-seen edge") baselines on the OpTC test set, CPU only, no model.
       (node count = #train+val snapshots in which the node appears as src or dst)
 Ties are broken uniformly at random: AUC is exact (average ranks); AP is averaged over 50 random
 tie-breaks; ROC is exact at tie-group boundaries and linear in between (randomized threshold).
-Usage (from the repository root):  python Euler/rona_novelty_baseline.py
+Usage (from D:/entente/ENTENTE):  python Euler/rona_novelty_baseline.py
 """
 import glob
 import json

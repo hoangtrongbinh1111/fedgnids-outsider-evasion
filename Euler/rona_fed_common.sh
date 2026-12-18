@@ -1,5 +1,6 @@
-# run from the repository root; activate your Python environment first
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+cd "$(dirname "$0")/.."
+source /c/Users/Admin/anaconda3/etc/profile.d/conda.sh
+conda activate entente2
 export CUDA_MODULE_LOADING=LAZY
 export PYTORCH_CUDA_ALLOC_CONF=max_split_size_mb:256
 R=Exps/rona

@@ -1,6 +1,6 @@
 '''
 Replay saved injection plans on a trained checkpoint and dump per-edge results, for the
-additional analyses (per-pair statistics, degree strata, TPR at fixed FPR under
+analyses requested in review (per-pair statistics, degree strata, TPR at fixed FPR under
 attack, previously-seen malicious edges, transfer attacks).
 
 For every evaluated plan it writes Exps/rona/<tag>/replay_<name>.npz with, per test edge

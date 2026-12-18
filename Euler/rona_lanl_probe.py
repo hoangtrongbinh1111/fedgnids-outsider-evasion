@@ -197,7 +197,7 @@ def main():
         }
         results['budgets']['b%d' % b] = agg
         print('B%d %s' % (b, json.dumps({k: v for k, v in agg.items() if k != 'per_window'})), flush=True)
-    out = os.path.join('Exps', 'lanl_probe_%s_%s_%s%s.json' % (tag, c.control, c.dst, c.suffix))
+    out = os.path.join('D:/entente/_tmp', 'lanl_probe_%s_%s_%s%s.json' % (tag, c.control, c.dst, c.suffix))
     json.dump(results, open(out, 'w'), indent=1)
     print('WROTE', out, flush=True)
 

@@ -1,7 +1,7 @@
 '''
 CIC-IDS-2017 (dataset 3) entry layer: reuses the LANL code path (rona_lanl) with CIC defaults.
-No existing file is modified. Data is produced by a CIC-IDS2017 preparation script into
-./data/cic (fl_lanl/ folder name kept so loaders/load_lanl.py runs unchanged).
+No existing file is modified. Data is produced by D:/entente/dataset3_probe/prep_cic2017.py into
+D:/entente/artifact_cic/data (fl_lanl/ folder name kept so loaders/load_lanl.py runs unchanged).
 
     import rona_cic; rona_cic.patch(); import rona_run as R; R.main()
 
@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rona_lanl
 
-CIC_DATA = os.environ.get('CIC_DATA', './data/cic')
+CIC_DATA = os.environ.get('CIC_DATA', 'D:/entente/artifact_cic/data')
 _meta = json.load(open(os.path.join(CIC_DATA, 'cic_meta.json')))
 
 rona_lanl.LC.update({'data': CIC_DATA, 'delta': _meta['delta'], 'tr_end': _meta['tr_end'],

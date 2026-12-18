@@ -15,7 +15,7 @@ What patch() swaps
 LANL-only flags (stripped before the OpTC parser sees them; stored in the checkpoint as --lanl_cfg
 so rona_attack_lanl reproduces exactly the same windows):
   --lanl_data DIR    folder holding fl_lanl/ and lanl_K_K.json   (default env LANL_DATA or
-                     ./data/lanl)
+                     D:/entente/artifact_lanl/data)
   --lanl_delta S     snapshot length in seconds (1800)
   --lanl_tr_end S    end of the training period (150885 = first redteam event)
   --lanl_val S       length of the validation tail (default max(tr_end/20, 2*delta) = 7544)
@@ -44,7 +44,7 @@ from loaders.tdata import TData
 from models import embedders
 from models.euler_detector import DetectorEncoder
 
-DEFAULT_DATA = os.environ.get('LANL_DATA', './data/lanl')
+DEFAULT_DATA = os.environ.get('LANL_DATA', 'D:/entente/artifact_lanl/data')
 
 LC = {'data': DEFAULT_DATA, 'delta': 1800, 'tr_end': L.DATE_OF_EVIL_LANL, 'val': None,
       'te_start': L.DATE_OF_EVIL_LANL, 'te_end': L.TIMES['all'], 'chunk': 50, 'cache': None}

@@ -1,5 +1,5 @@
 '''
-Gradient-free covering-edge attack (check against gradient masking in gmedn).
+Gradient-free covering-edge attack (review check against gradient masking in gmedn).
 
 Same threat model, budget, candidate rule, edge weight and trust as rona_attack.py, but the
 plan is chosen without gradients, by evaluating the exact deployed model:
@@ -176,7 +176,7 @@ def main():
     ap.add_argument('--control', default='src', choices=['src', 'reached'],
                     help='reached: hosts reached in earlier windows may also originate covering edges (as rona_attack.py)')
     ap.add_argument('--suffix', default='', help='extra suffix for the result json (keeps earlier budgets)')
-    ap.add_argument('--tau0', type=float, default=None, help='override of the plug-in trust floor')
+    ap.add_argument('--tau0', type=float, default=None, help='override of the plug-in trust floor (round 10)')
     ap.add_argument('--max_pool', type=int, default=0,
                     help='>0: greedy over a uniform subsample of at most this many pool edges, and random plans '
                          'drawn without listing all candidates (needed on LANL; default 0 = full pool)')

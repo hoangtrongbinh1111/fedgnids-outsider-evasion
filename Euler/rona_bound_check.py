@@ -1,5 +1,5 @@
 '''
-Numerical check of the influence bound of the paper on the RobustConv aggregators.
+Numerical check of Proposition 1 (THEORY_NOTES.md) on the RobustConv aggregators.
 
 One target node with |C| clean in-neighbors (+ self loop, weight 1) and |A| injected
 neighbors whose messages are placed adversarially far away (scale s). We report the

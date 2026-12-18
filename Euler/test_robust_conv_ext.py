@@ -1,5 +1,5 @@
 '''Unit tests for models/robust_conv_ext.py.  Run on CPU:
-    python Euler/test_robust_conv_ext.py
+    conda run -n entente_cpu python Euler/test_robust_conv_ext.py
 '''
 import os
 import sys

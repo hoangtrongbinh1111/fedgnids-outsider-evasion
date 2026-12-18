@@ -1,6 +1,6 @@
 '''
 Adversarial training (AT) against covering edges, adapted to the unsupervised link-prediction
-detector (baseline in the spirit of Xu et al., IJCAI'19 and Galli et al.).
+detector (review experiment; baseline in the spirit of Xu et al., IJCAI'19 and Galli et al.).
 
 The detector has no malicious labels at training time, so sampled pseudo-anomalies stand in
 for malicious edges. In every training forward pass (each client, each local step):
@@ -13,7 +13,7 @@ for malicious edges. In every training forward pass (each client, each local ste
   3. inner maximization: one gradient step (FGSM-style, as in fast adversarial training) of the
      attacker loss -log p(u, v) w.r.t. a continuous mask over the candidates, through the
      encoder AND the GRU; per pair the `budget` candidates with the most negative gradient are
-     inserted (weight inject_ew). With steps > 1, `steps` projected gradient
+     inserted (weight inject_ew). With steps > 1 (review round 5), `steps` projected gradient
      steps of size lr are taken instead and the `budget` largest mask entries per pair are kept;
   4. outer minimization: the usual BCE loss plus  lam * mean_t -log(1 - p_t(u, v))  on the
      pseudo-anomalies of the perturbed graph.

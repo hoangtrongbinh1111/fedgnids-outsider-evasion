@@ -1,5 +1,5 @@
 '''
-Semi-synthetic lateral movement on LANL (effect of target degree).
+Semi-synthetic lateral movement on LANL (review experiment on target degree).
 
 The real red-team edges are removed from the LANL test period, and synthetic lateral movement is
 inserted from the real compromised source hosts (sources of red-team edges) to targets of a chosen

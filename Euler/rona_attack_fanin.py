@@ -1,5 +1,5 @@
 '''
-Fan-in attack on the degree scale S_i of gmedn.
+Fan-in attack on the degree scale S_i of gmedn (review round 5).
 
 gmedn outputs S_i * gmed(messages), with S_i = sum_j n_ij the GCN mass of node i. The influence
 bound covers the location gmed; the scale grows with the injected weight that reaches i. This

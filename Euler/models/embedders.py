@@ -1,3 +1,4 @@
+import os
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -278,6 +279,15 @@ class RGCN(GCN):
         if T == 0:
             return None
         ei, ew, tr = self._batched(mask_enum)
+        keep_q = float(os.environ.get('TRAIN_KEEP', '1'))
+        if keep_q < 1.0 and self.training and torch.is_grad_enabled():
+            # random context ablation during training (2026-12-14): every message-passing edge is kept with
+            # probability TRAIN_KEEP, so that test-time ablated scoring (rona_ablate.py) is in distribution
+            keep = torch.rand(ei.size(1), device=ei.device) < keep_q
+            ei, ew, tr = ei[:, keep], ew[keep], tr[keep]
+        if float(os.environ.get('COVER_AUG', '0')) > 0 and self.training and torch.is_grad_enabled():
+            from cover_aug import augment       # cover-aware training augmentation (cover_aug.py)
+            ei, ew, tr = augment(self.data, ei, ew, tr, T, n)
         h = self.c1.lin(self.data.xs.to(self.device))      # one-hot input: same for every t
         h = h.repeat(T, 1)
         if torch.is_grad_enabled() and self.AGG != 'gcn':
@@ -308,7 +318,7 @@ class RGCN(GCN):
 
 class RArgus(RGCN):
     '''
-    Second architecture: the four-layer Argus encoder for OpTC of the released
+    Second architecture (review E5): the four-layer Argus encoder for OpTC of the released
     ENTENTE code (Argus_OPTC below: c1 -> c2 -> ReLU/dropout(0.1) -> c3 -> ReLU/dropout -> c4
     -> tanh, DropEdge(0.5) in training), with every GCNConv replaced by RobustConv so that the
     same aggregators and plug-in trust apply. With agg='gcn' and no trust each layer equals

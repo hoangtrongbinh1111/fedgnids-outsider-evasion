@@ -1,5 +1,5 @@
 '''
-Cross-silo detection under per-silo inference (subnet partition).
+Cross-silo detection under per-silo inference (review experiment, subnet partition).
 
 Every silo scores the edges it sees (its subgraph plus one-hop cross-silo edges) with the
 shared federated model, its own validation cutoff and its own trust history. An edge seen
