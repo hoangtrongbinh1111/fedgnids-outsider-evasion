@@ -153,6 +153,7 @@ The scripts below produce the later results of the paper. They are additive and 
 | Certificate and trust-mass analyses | `Euler/rona_certify.py`, `Euler/mass_budget.py` |
 | Learned trust and attacker variants tried (not claimed) | `Euler/learned_trust.py`, `Euler/bct_trust.py`, `Euler/rl_attacker.py`, `Euler/cover_aug.py` |
 | Cross-silo analyses (alert sharing, history isolation, cover placement) | `Euler/rona_fedresp.py` |
+| Stronger PGD (200 steps, restarts) and stealth-penalty sweep against GMed-T | `Euler/rona_attack_strong.py`, `Euler/rona_strong_job.sh`, `Euler/rona_stealth_job.sh`, `Euler/rona_strong_report.py` |
 | Paired pair-bootstrap gap, novelty rows N1/N2 and GIDS-Lite stand-in | `Euler/rona_pairgap.py`, `Euler/rona_novelty_rows.py` |
 | LANL alerts per hour and precision, trust state size, CPU inference time | `Euler/rona_lanl_alerts.py`, `Euler/rona_trust_state.py`, `Euler/rona_time_cpu.py` |
 
